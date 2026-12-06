@@ -15,7 +15,7 @@ import re
 import sys
 from pathlib import Path
 
-from export_course_index import extract_title, find_syllabus
+from export_course_index import extract_title, find_syllabus, load_course_config
 from validate_draft import parse_frontmatter, split_h2_sections
 
 
@@ -521,8 +521,10 @@ def render_bottom(meta: dict[str, object], content: str, course_dir: Path) -> st
             chips.append((label, href))
             seen_targets.add(href.split("#", 1)[0])
 
-    prev_file = str(meta.get("prev_lesson_file", ""))
-    prev_title = str(meta.get("prev_lesson_title", "上一课"))
+    prev_file = str(meta.get("prev_lesson_file", "") or "").strip()
+    if prev_file.lower() in ("none", "null", "无"):
+        prev_file = ""
+    prev_title = str(meta.get("prev_lesson_title", "") or "上一课").strip()
     chap_anc = str(meta.get("chapter_anchor", ""))
     syl_rel, syl_exists = get_syllabus_rel(course_dir)
     ref_pages = discover_reference_pages(course_dir)
@@ -562,13 +564,17 @@ def render_bottom(meta: dict[str, object], content: str, course_dir: Path) -> st
         out.append(f'      <div class="ask"><strong>自检追问：</strong>{render_inline(ask_m.group(1).strip())}</div>')
 
     # Nav
-    prev_nav_file = prev_file or syl_rel
     syl_chap_href = f"{syl_rel}#{chap_anc}" if chap_anc else syl_rel
     next_hint = str(meta.get("next_lesson_hint", "下一课（待制作）"))
     next_nav_href = str(meta.get("next_lesson_file", "")).strip() or syl_chap_href
+    prev_nav_slot = (
+        f'        <a href="{esc(prev_file)}">← {esc(prev_title)}</a>'
+        if prev_file
+        else '        <span class="disabled">← 本课为开篇首课</span>'
+    )
     out.append(
         '      <nav class="lesson-nav" aria-label="上下课导航">\n'
-        f'        <a href="{esc(prev_nav_file)}">← {esc(prev_title)}</a>\n'
+        f"{prev_nav_slot}\n"
         f'        <a href="{esc(syl_chap_href)}">返回课程大纲</a>\n'
         f'        <a href="{esc(next_nav_href)}">{esc(next_hint)} →</a>\n'
         "      </nav>"
@@ -624,9 +630,9 @@ def build_topbar_extra_links(course_dir: Path) -> str:
 
 def render_html(
     draft_path: Path,
-    palette: str = "indigo",
-    font: str = "xingkai",
-    bg: str = "paperboat",
+    palette: str | None = None,
+    font: str | None = None,
+    bg: str | None = None,
     brand: str | None = None,
 ) -> tuple[str, dict[str, object]]:
     global _ACTIVE_LESSONS_DIR
@@ -634,10 +640,17 @@ def render_html(
     meta, body = parse_frontmatter(raw)
     sections = split_h2_sections(body)
     course_dir = draft_path.parent.parent if draft_path.parent.name == ".handoff" else draft_path.parent
+    cfg = load_course_config(course_dir)
+    resolved_palette = palette or str(cfg.get("palette") or "indigo")
+    resolved_font = font or str(cfg.get("font") or "xingkai")
+    resolved_bg = bg if bg is not None else str(cfg.get("bg") if "bg" in cfg else "paperboat")
+    resolved_brand = brand or str(meta.get("brand") or cfg.get("brand") or f"{course_dir.name} · 由浅入深")
     prev_lessons_dir = _ACTIVE_LESSONS_DIR
     _ACTIVE_LESSONS_DIR = course_dir / "lessons"
     try:
-        return _render_html_body(meta, sections, course_dir, palette, font, bg, brand)
+        return _render_html_body(
+            meta, sections, course_dir, resolved_palette, resolved_font, resolved_bg, resolved_brand
+        )
     finally:
         _ACTIVE_LESSONS_DIR = prev_lessons_dir
 
@@ -721,6 +734,11 @@ def _render_html_body(
 
     doodle_tag = f'  <svg id="doodles" data-bg="{esc(bg)}" aria-hidden="true"></svg>\n' if bg and bg != "none" else ""
 
+    prev_top_file = str(meta.get("prev_lesson_file", "") or "").strip()
+    if prev_top_file.lower() in ("none", "null", "无"):
+        prev_top_file = ""
+    prev_top_link = f'\n      <a href="{esc(prev_top_file)}">上一课</a>' if prev_top_file else ""
+
     doc = f"""<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -738,8 +756,7 @@ def _render_html_body(
   <div class="topbar">
     <a class="topbar-brand" href="{esc(syl_rel)}">{esc(brand)}</a>
     <nav class="topbar-links" aria-label="课程导航">
-      <span class="topbar-pos">{esc(topbar_pos)}</span>
-      <a href="{esc(str(meta.get('prev_lesson_file') or syl_rel))}">上一课</a>{extra_nav}
+      <span class="topbar-pos">{esc(topbar_pos)}</span>{prev_top_link}{extra_nav}
       <a href="{esc(syl_chap_link)}">课程大纲</a>
     </nav>
   </div>
@@ -793,10 +810,10 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Render a validated Markdown draft into MyStyle HTML.")
     parser.add_argument("draft", help="Path to `<course>/.handoff/<lesson>-draft.md`")
     parser.add_argument("-o", "--output", default=None, help="Output HTML path (defaults to `<course>/lessons/<lesson>-<slug>.html`)")
-    parser.add_argument("--palette", default="indigo")
-    parser.add_argument("--font", default="xingkai")
-    parser.add_argument("--bg", default="paperboat")
-    parser.add_argument("--brand", default=None)
+    parser.add_argument("--palette", default=None, help="MyStyle palette (defaults to course.json or indigo)")
+    parser.add_argument("--font", default=None, help="MyStyle font (defaults to course.json or xingkai)")
+    parser.add_argument("--bg", default=None, help="MyStyle margin background (defaults to course.json or paperboat)")
+    parser.add_argument("--brand", default=None, help="Topbar brand (defaults to frontmatter/course.json)")
     args = parser.parse_args()
 
     draft_path = Path(args.draft).resolve()

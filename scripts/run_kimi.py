@@ -25,6 +25,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -82,13 +83,13 @@ def build_prompt(
             "你仅负责阶段 1 纯 Markdown 讲义出稿，禁止调用任何编排类 Skill。"
             f"请一轮并行读取 {inputs}（已含全部必要上下文，勿散读其他项目文件），严格以 {guide} 为唯一规范执行；"
             f"{write_hint}"
-            f"完成后按指南直接运行 python {val} {draft} 校验并按需局部修净，最后用 3-4 行中文汇报结束。"
+            f"完成后按指南直接运行 python \"{val}\" \"{draft}\" 校验并按需局部修净，最后用 3-4 行中文汇报结束。"
         )
 
     return (
         "你仅负责阶段 1 讲义局部返修，禁止调用任何编排类 Skill。"
         f"请读取 {review}，对照 {guide} 对 {draft} 逐条局部修改（禁改其他文件），"
-        f"完成后直接运行 python {val} {draft} 修净至 0 errors、0 warnings 并用 3-4 行中文汇报。"
+        f"完成后直接运行 python \"{val}\" \"{draft}\" 修净至 0 errors、0 warnings 并用 3-4 行中文汇报。"
     )
 
 
@@ -102,7 +103,8 @@ def run_once_streaming(
     session_id: str | None = None,
     model: str | None = None,
     cwd: str | None = None,
-) -> tuple[int, str, float]:
+    timeout: int | None = None,
+) -> tuple[int, str, float, bool]:
     cmd = [kimi_exe, "--output-format", "text"]
     if session_id:
         cmd.extend(["-S", session_id])
@@ -118,6 +120,7 @@ def run_once_streaming(
     chunks: list[str] = []
     file_mode = "a" if append_log else "w"
     t0 = time.monotonic()
+    timed_out = False
 
     with log_path.open(file_mode, encoding="utf-8", errors="replace") as log_fp:
         log_fp.write(header_note + "\n")
@@ -134,15 +137,57 @@ def run_once_streaming(
             bufsize=1,
             env=env,
         )
-        assert proc.stdout is not None
-        for line in proc.stdout:
-            chunks.append(line)
-            log_fp.write(line)
+        timer: threading.Timer | None = None
+        if timeout and timeout > 0:
+            def _on_timeout() -> None:
+                nonlocal timed_out
+                timed_out = True
+                if os.name == "nt":
+                    try:
+                        subprocess.run(
+                            ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                            timeout=5,
+                        )
+                    except Exception:
+                        pass
+                try:
+                    proc.terminate()
+                except OSError:
+                    pass
+                try:
+                    proc.wait(timeout=3)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except OSError:
+                        pass
+
+            timer = threading.Timer(timeout, _on_timeout)
+            timer.daemon = True
+            timer.start()
+
+        try:
+            assert proc.stdout is not None
+            for line in proc.stdout:
+                chunks.append(line)
+                log_fp.write(line)
+                log_fp.flush()
+            proc.wait()
+        finally:
+            if timer is not None:
+                timer.cancel()
+
+        if timed_out:
+            note = f"\n# [run_kimi v3.2] TIMED OUT after {timeout}s and terminated process.\n"
+            chunks.append(note)
+            log_fp.write(note)
             log_fp.flush()
-        proc.wait()
 
     elapsed = round(time.monotonic() - t0, 1)
-    return proc.returncode, "".join(chunks), elapsed
+    exit_code = 124 if timed_out else proc.returncode
+    return exit_code, "".join(chunks), elapsed, timed_out
 
 
 def tail_lines(text: str, count: int = 8) -> list[str]:
@@ -166,6 +211,12 @@ def main() -> int:
         help="Path to kimi-course-collab skill directory (only references/ and scripts/ are exposed)",
     )
     parser.add_argument("--cwd", default=None, help="Working directory for running kimi")
+    parser.add_argument(
+        "--timeout",
+        type=int,
+        default=None,
+        help="Optional hard timeout in seconds (terminates stuck CLI process with exit code 124)",
+    )
     args = parser.parse_args()
 
     course_path = Path(args.course)
@@ -225,12 +276,13 @@ def main() -> int:
     kimi_exe = find_kimi()
     started_at = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     header = (
-        f"# [run_kimi v3.0] mode={args.mode} lesson={args.lesson} "
+        f"# [run_kimi v3.2] mode={args.mode} lesson={args.lesson} "
         f"started={started_at} session={session_to_use or 'fresh'}"
+        + (f" timeout={args.timeout}s" if args.timeout else "")
     )
 
     used_fallback = False
-    code, raw_output, elapsed = run_once_streaming(
+    code, raw_output, elapsed, timed_out = run_once_streaming(
         kimi_exe=kimi_exe,
         prompt=prompt,
         add_dirs=add_dirs,
@@ -240,13 +292,14 @@ def main() -> int:
         session_id=session_to_use,
         model=args.model,
         cwd=args.cwd,
+        timeout=args.timeout,
     )
 
-    # Fallback if `-S <session_id>` failed in review mode
-    if args.mode == "review" and session_to_use and code != 0:
+    # Fallback if `-S <session_id>` failed in review mode (skip fallback on timeout)
+    if args.mode == "review" and session_to_use and code != 0 and not timed_out:
         used_fallback = True
         fb_header = f"\n=== RESUME (-S {session_to_use}) FAILED (exit={code}); FALLBACK FRESH SESSION ==="
-        code2, raw_output2, elapsed2 = run_once_streaming(
+        code2, raw_output2, elapsed2, timed_out2 = run_once_streaming(
             kimi_exe=kimi_exe,
             prompt=prompt,
             add_dirs=add_dirs,
@@ -256,19 +309,22 @@ def main() -> int:
             session_id=None,
             model=args.model,
             cwd=args.cwd,
+            timeout=args.timeout,
         )
         raw_output = raw_output + "\n" + raw_output2
         code = code2
         elapsed = round(elapsed + elapsed2, 1)
+        timed_out = timed_out or timed_out2
 
     new_session = extract_session_id(raw_output) or session_to_use
     if new_session:
         session_file.write_text(new_session + "\n", encoding="utf-8")
 
     summary = {
-        "status": "ok" if (code == 0 and draft_path.exists()) else "error",
+        "status": "ok" if (code == 0 and draft_path.exists() and not timed_out) else "error",
         "mode": args.mode,
         "exit_code": code,
+        "timed_out": timed_out,
         "elapsed_seconds": elapsed,
         "session_id": new_session,
         "resumed_session": bool(session_to_use and not used_fallback),

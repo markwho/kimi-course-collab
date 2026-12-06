@@ -1,0 +1,34 @@
+.table-wrap {
+  overflow-x: auto;
+}
+
+[data-timeline-lab].is-enhanced [data-timeline-step][hidden] {
+  display: none;
+}
+
+.timeline-lab-note {
+  color: var(--ink-soft);
+  font-size: 0.9rem;
+}
+
+@media print {
+  [data-timeline-step] {
+    display: block !important;
+    break-inside: avoid;
+  }
+
+  details.recall > :not(summary),
+  details.checkpoint > :not(summary) {
+    display: block !important;
+  }
+
+  details.recall::details-content,
+  details.checkpoint::details-content {
+    content-visibility: visible !important;
+  }
+
+  .c-progress,
+  .sim-btns {
+    display: none !important;
+  }
+}

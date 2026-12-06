@@ -25,9 +25,13 @@ from __future__ import annotations
 import argparse
 import datetime
 import html
+import io
 import json
 import re
+import shutil
+import subprocess
 import sys
+import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -327,6 +331,96 @@ def register_in_sources_readme(
     return True
 
 
+def extract_pdf_to_markdown(raw_bytes: bytes) -> tuple[str | None, list[str], str]:
+    """Extract PDF bytes into clean Markdown lines with `## Page N` markers.
+
+    Tries (in order): PyMuPDF (`fitz`), `pypdf` / `PyPDF2`, then `pdftotext -raw`.
+    Returns `(backend_used, body_lines, error_message)`.
+    """
+    # 1. PyMuPDF (best reading-order layout for 2-column academic papers)
+    try:
+        import fitz  # type: ignore
+
+        doc = fitz.open(stream=raw_bytes, filetype="pdf")
+        lines: list[str] = []
+        for idx, page in enumerate(doc, 1):
+            lines.append(f"## Page {idx}")
+            lines.append("")
+            txt = (page.get_text("text") or "").strip()
+            if txt:
+                lines.extend(ln.rstrip() for ln in txt.splitlines())
+                lines.append("")
+        doc.close()
+        return "pymupdf", lines, ""
+    except ImportError:
+        pass
+    except Exception as exc:
+        return None, [], f"PyMuPDF failed to parse PDF: {exc}"
+
+    # 2. pypdf / PyPDF2
+    for mod_name in ("pypdf", "PyPDF2"):
+        try:
+            mod = __import__(mod_name)
+            reader = mod.PdfReader(io.BytesIO(raw_bytes))
+            lines = []
+            for idx, page in enumerate(reader.pages, 1):
+                lines.append(f"## Page {idx}")
+                lines.append("")
+                txt = (page.extract_text() or "").strip()
+                if txt:
+                    lines.extend(ln.rstrip() for ln in txt.splitlines())
+                    lines.append("")
+            return mod_name, lines, ""
+        except ImportError:
+            continue
+        except Exception as exc:
+            return None, [], f"{mod_name} failed to parse PDF: {exc}"
+
+    # 3. CLI `pdftotext -raw`
+    pdftotext = shutil.which("pdftotext")
+    if pdftotext:
+        tmp_path: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as tf:
+                tf.write(raw_bytes)
+                tmp_path = Path(tf.name)
+            proc = subprocess.run(
+                [pdftotext, "-raw", str(tmp_path), "-"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=60,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                pages = proc.stdout.split("\x0c")
+                lines = []
+                for idx, pg in enumerate(pages, 1):
+                    pg_s = pg.strip()
+                    if not pg_s:
+                        continue
+                    lines.append(f"## Page {idx}")
+                    lines.append("")
+                    lines.extend(ln.rstrip() for ln in pg_s.splitlines())
+                    lines.append("")
+                return "pdftotext", lines, ""
+        except Exception as exc:
+            return None, [], f"pdftotext failed: {exc}"
+        finally:
+            if tmp_path and tmp_path.exists():
+                try:
+                    tmp_path.unlink()
+                except OSError:
+                    pass
+
+    return (
+        None,
+        [],
+        "No PDF extractor available (`pymupdf`, `pypdf`, `PyPDF2`, or `pdftotext`). "
+        "Install one (e.g. `pip install pypdf` or `pip install pymupdf`) and retry.",
+    )
+
+
 def fetch_and_save(
     course_dir: Path,
     url: str,
@@ -338,78 +432,107 @@ def fetch_and_save(
     sources_dir = course_dir / ".sources"
     sources_dir.mkdir(parents=True, exist_ok=True)
 
-    req = urllib.request.Request(
-        url,
-        headers={
-            "User-Agent": "Mozilla/5.0 (compatible; CourseCollabSourceFetcher/1.0)",
-            "Accept": "text/html,text/plain,text/markdown;q=0.9,*/*;q=0.5",
-        },
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            ctype = resp.headers.get("Content-Type", "").lower()
-            raw_bytes = resp.read()
-    except urllib.error.HTTPError as exc:
-        return {"status": "error", "error": f"HTTP {exc.code}: {exc.reason}", "url": url}
-    except Exception as exc:
-        return {"status": "error", "error": str(exc), "url": url}
-
-    # Decode cleanly
-    charset_m = re.search(r"charset=([A-Za-z0-9_-]+)", ctype)
-    enc = charset_m.group(1) if charset_m else "utf-8"
-    try:
-        text = raw_bytes.decode(enc, errors="replace")
-    except LookupError:
-        text = raw_bytes.decode("utf-8", errors="replace")
-
-    lower_head = text[:8000].lower()
-    if any(pat in lower_head for pat in CHALLENGE_PATTERNS):
-        return {
-            "status": "blocked",
-            "error": "Target returned an anti-bot or CAPTCHA challenge page; stopped per compliance rules.",
-            "url": url,
-        }
-
-    url_path_lower = urllib.parse.urlparse(url).path.lower()
-    is_plain = (
-        "text/plain" in ctype
-        or "text/markdown" in ctype
-        or url_path_lower.endswith((".txt", ".md", ".tex", ".rst"))
-    )
-
-    if is_plain:
-        ext = Path(url_path_lower).suffix or ".txt"
-        filename = name or slugify_filename(url, ext)
-        out_path = sources_dir / filename
-        if out_path.exists() and not overwrite:
-            return {"status": "exists", "output_path": str(out_path), "message": "File already cached; pass --overwrite to replace."}
-        title = Path(filename).stem
-        body_lines = text.splitlines()
-        if ext in (".md", ".txt"):
-            final_text, h_cnt = build_indexed_document(title, url, body_lines)
-        else:
-            # Keep .tex verbatim without breaking LaTeX syntax
-            final_text = text
-            h_cnt = len(extract_plain_headings(body_lines))
+    is_local_file = not re.match(r"^https?://", url.strip(), re.IGNORECASE)
+    ctype = ""
+    if is_local_file:
+        local_path = Path(url).expanduser().resolve()
+        if not local_path.is_file():
+            return {"status": "error", "error": f"Local source file not found: {local_path}", "url": url}
+        raw_bytes = local_path.read_bytes()
+        url_path_lower = local_path.name.lower()
+        display_source = local_path.name
     else:
-        filename = name or slugify_filename(url, ".md")
+        req = urllib.request.Request(
+            url,
+            headers={
+                "User-Agent": "Mozilla/5.0 (compatible; CourseCollabSourceFetcher/1.0)",
+                "Accept": "text/html,application/pdf,text/plain,text/markdown;q=0.9,*/*;q=0.5",
+            },
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                ctype = resp.headers.get("Content-Type", "").lower()
+                raw_bytes = resp.read()
+        except urllib.error.HTTPError as exc:
+            return {"status": "error", "error": f"HTTP {exc.code}: {exc.reason}", "url": url}
+        except Exception as exc:
+            return {"status": "error", "error": str(exc), "url": url}
+        url_path_lower = urllib.parse.urlparse(url).path.lower()
+        display_source = url
+
+    is_pdf = (
+        "application/pdf" in ctype
+        or url_path_lower.endswith(".pdf")
+        or raw_bytes[:5] == b"%PDF-"
+    )
+
+    pdf_backend: str | None = None
+    if is_pdf:
+        default_stem = Path(url_path_lower).stem if is_local_file else slugify_filename(url, ".md")[:-3]
+        filename = name or f"{default_stem}.md"
         out_path = sources_dir / filename
         if out_path.exists() and not overwrite:
             return {"status": "exists", "output_path": str(out_path), "message": "File already cached; pass --overwrite to replace."}
-        extractor = CleanDocExtractor()
-        extractor.feed(text)
-        title, body_lines = extractor.finalize()
-        final_text, h_cnt = build_indexed_document(title or Path(filename).stem, url, body_lines)
+        pdf_backend, body_lines, pdf_err = extract_pdf_to_markdown(raw_bytes)
+        if not pdf_backend:
+            return {"status": "error", "error": pdf_err, "url": display_source}
+        title = Path(filename).stem
+        final_text, h_cnt = build_indexed_document(title, display_source, body_lines)
+    else:
+        # Decode cleanly
+        charset_m = re.search(r"charset=([A-Za-z0-9_-]+)", ctype)
+        enc = charset_m.group(1) if charset_m else "utf-8"
+        try:
+            text = raw_bytes.decode(enc, errors="replace")
+        except LookupError:
+            text = raw_bytes.decode("utf-8", errors="replace")
+
+        lower_head = text[:8000].lower()
+        if not is_local_file and any(pat in lower_head for pat in CHALLENGE_PATTERNS):
+            return {
+                "status": "blocked",
+                "error": "Target returned an anti-bot or CAPTCHA challenge page; stopped per compliance rules.",
+                "url": url,
+            }
+
+        is_plain = (
+            "text/plain" in ctype
+            or "text/markdown" in ctype
+            or url_path_lower.endswith((".txt", ".md", ".tex", ".rst"))
+        )
+
+        if is_plain:
+            ext = Path(url_path_lower).suffix or ".txt"
+            filename = name or (Path(url_path_lower).name if is_local_file else slugify_filename(url, ext))
+            out_path = sources_dir / filename
+            if out_path.exists() and not overwrite:
+                return {"status": "exists", "output_path": str(out_path), "message": "File already cached; pass --overwrite to replace."}
+            title = Path(filename).stem
+            body_lines = text.splitlines()
+            if ext in (".md", ".txt"):
+                final_text, h_cnt = build_indexed_document(title, display_source, body_lines)
+            else:
+                final_text = text
+                h_cnt = len(extract_plain_headings(body_lines))
+        else:
+            filename = name or (f"{Path(url_path_lower).stem}.md" if is_local_file else slugify_filename(url, ".md"))
+            out_path = sources_dir / filename
+            if out_path.exists() and not overwrite:
+                return {"status": "exists", "output_path": str(out_path), "message": "File already cached; pass --overwrite to replace."}
+            extractor = CleanDocExtractor()
+            extractor.feed(text)
+            title, body_lines = extractor.finalize()
+            final_text, h_cnt = build_indexed_document(title or Path(filename).stem, display_source, body_lines)
 
     out_path.write_text(final_text, encoding="utf-8")
     size_bytes = out_path.stat().st_size
     size_kb = round(size_bytes / 1024, 1)
-    readme_updated = register_in_sources_readme(course_dir, filename, title, url, note, size_kb)
+    readme_updated = register_in_sources_readme(course_dir, filename, title, display_source, note, size_kb)
     index_stats = export_index(course_dir, course_dir / ".handoff" / "course-index.md")
 
-    return {
+    res_obj: dict[str, object] = {
         "status": "ok",
-        "url": url,
+        "url": display_source,
         "output_path": str(out_path),
         "bytes": size_bytes,
         "kb": size_kb,
@@ -418,6 +541,9 @@ def fetch_and_save(
         "readme_updated": readme_updated,
         "cached_sources_total": index_stats.get("cached_sources"),
     }
+    if pdf_backend:
+        res_obj["pdf_backend"] = pdf_backend
+    return res_obj
 
 
 def main() -> int:
@@ -425,7 +551,7 @@ def main() -> int:
         description="Fetch an official primary source URL, clean HTML to indexed Markdown, and cache it into `<course>/.sources/`."
     )
     parser.add_argument("course", help="Course root directory (e.g. Raft, Redis)")
-    parser.add_argument("url", help="Official primary source URL (HTML, Markdown, .tex, or plain text)")
+    parser.add_argument("url", help="Official primary source URL or local file path (HTML, PDF, Markdown, .tex, or text)")
     parser.add_argument("--name", default=None, help="Output filename inside `.sources/` (auto-derived if omitted)")
     parser.add_argument("--note", default="", help="Short usage note written to `.sources/README.md`")
     parser.add_argument("--overwrite", action="store_true", help="Overwrite if target filename already exists")

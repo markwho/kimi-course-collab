@@ -1,4 +1,4 @@
-# 阶段 1 备课与出稿唯一指南（Kimi 专用 · v3.1）
+# 阶段 1 备课与出稿唯一指南（Kimi 专用 · v3.2）
 
 > 本文件是阶段 1 的**唯一规章、教学准则与模板真相源**。一轮并行读取 `brief.md`、`context.md`（已打包全课总览、目标章大纲、`AGENTS` 专属红线、Open Loops、ZPD、资源索引、锚点与术语）与本文件即可开写，无需散读其他项目文件（仅当 `context.md` 提示超阈值裁剪时再按需查 `course-index.md`）。
 
@@ -26,9 +26,9 @@
 
 - **写白名单**：仅可写 `<course>/.handoff/<lesson>-draft.md`、向 `<course>/.sources/` 仅新增原文、以及系统临时目录（用完清理）；**严禁改其他项目文件**；**严禁写任何 HTML/CSS/JS 标签**。
 - **下游脚本精确口径**：
-  1. **YAML**：照搬 `brief.md` 预填字段；免填 `stats`；仅当下课已发布时填 `next_lesson_file`。
+  1. **YAML**：照搬 `brief.md` 预填字段；免填 `stats`；第 `0001` 课（无前序已发布课件时）可省略或留空 `prev_lesson_file` 与 `prev_lesson_title`；仅当下课已发布时填 `next_lesson_file`。
   2. **分步推演**：`lab_name` 用简洁 `kebab-case`（勿加 `lab-` 前缀）；非步骤 `###` 块（汇总表/提示框）**统一放最后一步之后**；每步含 3 列表格 + 两条 `核心结论` 标记。
-  3. **一手资料**：仅 `- **首选一手阅读**：` 与 `- **课程互链**：` 必选；`延伸 / 完整讨论` 与 `实现视角选读` 按需可选。正文行内引用旧课请用 `[标题](file.html#id)` 可点击链接。
+  3. **一手资料**：`- **首选一手阅读**：` 必选；`- **课程互链**：` 在存在前序课件时必选（第 `0001` 课开篇首课可省略）；`延伸 / 完整讨论` 与 `实现视角选读` 按需可选。正文行内引用旧课请用 `[标题](file.html#id)` 可点击链接。
   4. **底部与同步建议**：`## 底部组件内容` / `## 同步建议` 加不加序号均可；`了解更多芯片` 只写 2–4 条一手资料（标准导航芯片自动补齐）。若正文出现“留待第 X 课 / 下篇再展开”等延后承诺，须在 `Open Loops 更新清单` 登记为新承诺或写出覆盖它的既有 `OL-XX` 编号。
 - **零回读自检与防微调返工**：写完**不要整篇 `Read` 回读，也不自写校验脚本**；直接跑一次 `validate_draft.py`，有 error / warning 或明显错别字再局部 `Edit` 修净至 **`0 errors, 0 warnings`**。**字数区间为软参考**，校验通过且未报超长 `INFO` 时**严禁为扣减几十个字多轮 `Edit` 返工**，直接用 3–4 行中文汇报结束。
 
@@ -51,8 +51,8 @@ phase_name: "阶段名称"
 phase_anchor: "phase-X"
 crumb_current: "面包屑末级短名"
 description: "1-2 句核心摘要"
-prev_lesson_file: "00YY-prev.html"
-prev_lesson_title: "第 YY 课：..."
+prev_lesson_file: "00YY-prev.html"   # 第 01 课留空或注释掉
+prev_lesson_title: "第 YY 课：..."   # 第 01 课留空或注释掉
 next_lesson_hint: "下课预告或完结说明"
 # next_lesson_file: "00ZZ-next.html"
 chapter_progress_pct: 50

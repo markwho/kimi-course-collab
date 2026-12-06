@@ -30,11 +30,22 @@ REQUIRED_META = [
     "phase_anchor",
     "crumb_current",
     "description",
-    "prev_lesson_file",
-    "prev_lesson_title",
     "next_lesson_hint",
     "chapter_progress_pct",
 ]
+
+
+def parse_lesson_sort_key(token: str) -> tuple[int, str] | None:
+    """Parse lesson identifiers like `0001`, `0012a`, or `0012a-bonus.html` into `(12, 'a')`."""
+    m = re.match(r"^0*(\d{1,4})([A-Za-z]?)(?:-|$)", token.strip())
+    if not m:
+        return None
+    return int(m.group(1)), m.group(2).lower()
+
+
+def _normalize_optional_scalar(val: object) -> str:
+    s = str(val or "").strip()
+    return "" if s.lower() in ("none", "null", "无", "-") else s
 
 FORBIDDEN_HTML_RE = re.compile(
     r"<\s*/?\s*(?:div|section|article|table|thead|tbody|tr|th|td|style|script|svg|figure|figcaption|details|summary|nav|header|footer|main|h[1-6]|p|ul|ol|li|span|a)\b",
@@ -180,7 +191,8 @@ def classify_open_loops(
     notes_path: Path, lesson_num: str, chapter_anchor: str = ""
 ) -> dict[str, list[dict[str, str]]]:
     """Classify all `[ ]` Open Loops into targeted / overdue / unscheduled for a given lesson."""
-    lesson_int = int(lesson_num) if lesson_num.isdigit() else None
+    lk = parse_lesson_sort_key(lesson_num or "")
+    lesson_int = lk[0] if lk else None
     chap_m = re.search(r"(\d+)", chapter_anchor or "")
     chap_int = int(chap_m.group(1)) if chap_m else None
 
@@ -284,6 +296,32 @@ def validate(draft_path: Path, course_dir: Path, strict: bool = False) -> tuple[
         val = meta.get(k)
         if val is None or val == "" or val == []:
             errors.append(f"Frontmatter missing required field: `{k}`")
+
+    # Determine whether earlier published lessons exist (supports Lesson 01 cold start cleanly)
+    cur_lesson_str = str(meta.get("lesson_number", "")).strip()
+    cur_key = parse_lesson_sort_key(cur_lesson_str)
+    lessons_dir = course_dir / "lessons"
+    earlier_lessons: list[Path] = []
+    if lessons_dir.exists():
+        for lf in sorted(lessons_dir.glob("*.html")):
+            fk = parse_lesson_sort_key(lf.name)
+            if fk is None:
+                continue
+            if cur_key is None or fk < cur_key:
+                earlier_lessons.append(lf)
+    is_cold_start = (not earlier_lessons) or (cur_key is not None and cur_key == (1, ""))
+    stats["is_cold_start"] = is_cold_start
+
+    prev_file_norm = _normalize_optional_scalar(meta.get("prev_lesson_file"))
+    prev_title_norm = _normalize_optional_scalar(meta.get("prev_lesson_title"))
+    if prev_file_norm:
+        if not prev_title_norm:
+            errors.append("Frontmatter has `prev_lesson_file` but is missing `prev_lesson_title`.")
+    elif not is_cold_start:
+        errors.append(
+            "Frontmatter missing required field: `prev_lesson_file` "
+            "(earlier lesson(s) exist in `lessons/`; omit only for Lesson 01)."
+        )
 
     # 2. Pure Markdown check (no HTML tags)
     clean_body = strip_code_regions(body)
@@ -420,7 +458,7 @@ def validate(draft_path: Path, course_dir: Path, strict: bool = False) -> tuple[
         _, sc = sources
         if "首选一手阅读" not in sc:
             errors.append("Sources section missing `首选一手阅读`.")
-        if "课程互链" not in sc:
+        if "课程互链" not in sc and not is_cold_start:
             errors.append("Sources section missing `课程互链`.")
         # Check cross-link files & anchors (supports both `file.html#id` and [label](file.html#id))
         cross_links = re.findall(r"(?m)^\s*-\s+`([^`]+\.html(?:#[^`]+)?)`", sc)
@@ -471,12 +509,11 @@ def validate(draft_path: Path, course_dir: Path, strict: bool = False) -> tuple[
             )
 
     # Check prev_lesson_file, optional next_lesson_file & chapter/phase anchors in syllabus
-    prev_file = str(meta.get("prev_lesson_file", ""))
-    if prev_file:
-        err = check_local_anchor(course_dir, prev_file)
+    if prev_file_norm:
+        err = check_local_anchor(course_dir, prev_file_norm)
         if err:
             errors.append(f"Frontmatter prev_lesson_file error: {err}")
-    next_file = str(meta.get("next_lesson_file", "")).strip()
+    next_file = _normalize_optional_scalar(meta.get("next_lesson_file"))
     if next_file:
         err = check_local_anchor(course_dir, next_file)
         if err:

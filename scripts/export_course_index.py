@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import html
+import json
 import re
 import sys
 from pathlib import Path
@@ -24,6 +25,18 @@ from pathlib import Path
 
 SYLLABUS_CANDIDATES = ("大纲.html", "syllabus.html", "index.html", "outline.html")
 NAV_ONLY_IDS = {"chapter-index", "scope", "toc", "doodles"}
+
+
+def load_course_config(course_dir: Path) -> dict[str, object]:
+    """Load optional `<course>/course.json` defaults (returns `{}` if absent or invalid)."""
+    cfg_path = course_dir / "course.json"
+    if not cfg_path.exists():
+        return {}
+    try:
+        data = json.loads(cfg_path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, json.JSONDecodeError):
+        return {}
 
 
 def strip_tags(s: str) -> str:
@@ -128,6 +141,12 @@ def find_syllabus(course_dir: Path, explicit: str | None = None) -> Path | None:
     if explicit:
         p = course_dir / explicit
         return p if p.exists() else None
+    cfg = load_course_config(course_dir)
+    cfg_syl = cfg.get("syllabus")
+    if isinstance(cfg_syl, str) and cfg_syl.strip():
+        p = course_dir / cfg_syl.strip()
+        if p.exists():
+            return p
     for name in SYLLABUS_CANDIDATES:
         p = course_dir / name
         if p.exists():

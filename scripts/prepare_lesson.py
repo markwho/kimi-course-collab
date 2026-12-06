@@ -32,15 +32,20 @@ from export_course_index import (
     extract_primary_anchors,
     extract_title,
     find_syllabus,
+    load_course_config,
     parse_syllabus_structure,
     strip_tags,
 )
-from validate_draft import classify_open_loops, parse_all_open_loops
+from validate_draft import classify_open_loops, parse_all_open_loops, parse_lesson_sort_key
+
+
+def lesson_sort_key(token: str) -> tuple[int, str] | None:
+    return parse_lesson_sort_key(token)
 
 
 def lesson_num_int(filename: str) -> int | None:
-    m = re.match(r"^(\d{3,4})-", filename)
-    return int(m.group(1)) if m else None
+    k = parse_lesson_sort_key(filename)
+    return k[0] if k else None
 
 
 def clean_lesson_title(raw_title: str) -> str:
@@ -192,7 +197,7 @@ def extract_syllabus_chapter_and_phase(
 
 
 def extract_notes_slice(
-    notes_path: Path, lesson_int: int, tail_count: int = 5, remake: bool = False
+    notes_path: Path, lesson_token: str, tail_count: int = 5, remake: bool = False
 ) -> str:
     if not notes_path.exists():
         return "*(未找到 NOTES.md)*"
@@ -237,10 +242,12 @@ def extract_notes_slice(
             if ln.strip().startswith("- ")
         ]
         if remake:
-            same_pat = re.compile(rf"第\s*0*{lesson_int}\s*课")
-            filtered = [b for b in bullets if not same_pat.search(b)]
-            if len(filtered) < len(bullets):
-                bullets = filtered
+            lk = lesson_sort_key(lesson_token)
+            if lk:
+                same_pat = re.compile(rf"第\s*0*{lk[0]}{re.escape(lk[1])}\s*课", re.IGNORECASE)
+                filtered = [b for b in bullets if not same_pat.search(b)]
+                if len(filtered) < len(bullets):
+                    bullets = filtered
         recent = bullets[-tail_count:] if tail_count > 0 else bullets
         parts.append(f"### 最近 {len(recent)} 条历史教学记录" + ("（重制模式已自动屏蔽本课旧版摘要）" if remake else ""))
         parts.extend(recent)
@@ -252,7 +259,7 @@ def extract_prev_handoff(course_dir: Path, prev_file: str) -> str:
     """Extract a compact ~500-char handoff summary from the previous lesson."""
     if not prev_file:
         return "*(无前序课程，本课为第 1 课)*"
-    m = re.match(r"^(\d{3,4})-", prev_file)
+    m = re.match(r"^(\d{3,4}[A-Za-z]?)-", prev_file)
     prev_num = m.group(1) if m else ""
     prev_draft = course_dir / ".handoff" / f"{prev_num}-draft.md" if prev_num else None
 
@@ -323,7 +330,7 @@ def prepare_lesson(
     handoff_dir.mkdir(parents=True, exist_ok=True)
     (course_dir / ".sources").mkdir(parents=True, exist_ok=True)
 
-    lesson_int = int(lesson)
+    lesson_key = lesson_sort_key(lesson)
 
     # 1. Refresh full course index
     index_stats = export_index(course_dir, handoff_dir / "course-index.md")
@@ -340,7 +347,7 @@ def prepare_lesson(
         if log_path.exists():
             log_path.write_text("", encoding="utf-8")
 
-    # 3. Discover prev / current / next published lessons
+    # 3. Discover prev / current / next published lessons (supports numeric & suffix IDs like `0012a`)
     lessons_dir = course_dir / "lessons"
     lesson_files = sorted(lessons_dir.glob("*.html")) if lessons_dir.exists() else []
 
@@ -350,24 +357,25 @@ def prepare_lesson(
     prev_title = ""
     next_title = ""
 
-    by_num: list[tuple[int, Path]] = []
+    by_key: list[tuple[tuple[int, str], Path]] = []
     for lf in lesson_files:
-        n = lesson_num_int(lf.name)
-        if n is not None:
-            by_num.append((n, lf))
-            if n == lesson_int:
+        k = lesson_sort_key(lf.name)
+        if k is not None:
+            by_key.append((k, lf))
+            if lesson_key is not None and k == lesson_key:
                 existing_slug = lf.stem.split("-", 1)[1] if "-" in lf.stem else ""
+    by_key.sort(key=lambda pair: pair[0])
 
-    if not prev_file:
-        earlier = [lf for n, lf in by_num if n < lesson_int]
+    if not prev_file and lesson_key is not None:
+        earlier = [lf for k, lf in by_key if k < lesson_key]
         if earlier:
             prev_file = earlier[-1].name
     if prev_file and (lessons_dir / prev_file).exists():
         raw_t = extract_title((lessons_dir / prev_file).read_text(encoding="utf-8", errors="replace"), prev_file)
         prev_title = clean_lesson_title(raw_t)
 
-    if not next_file:
-        later = [lf for n, lf in by_num if n > lesson_int]
+    if not next_file and lesson_key is not None:
+        later = [lf for k, lf in by_key if k > lesson_key]
         if later:
             next_file = later[0].name
     if next_file and (lessons_dir / next_file).exists():
@@ -392,7 +400,7 @@ def prepare_lesson(
 
     # 6. Build smart-thresholded lesson anchor table
     eligible_lessons = [
-        lf for lf in lesson_files if not (remake and lesson_num_int(lf.name) == lesson_int)
+        lf for lf in lesson_files if not (remake and lesson_key is not None and lesson_sort_key(lf.name) == lesson_key)
     ]
     lessons_trimmed = False
     if len(eligible_lessons) > lesson_threshold:
@@ -436,24 +444,27 @@ def prepare_lesson(
                     factored_notes.append(f"`#{cand}`（全部课件均有）")
 
     anchor_rows: list[str] = []
-    if factored_notes:
-        anchor_rows.append("> 通用尾锚点（已提取公因式，下表仅列各课独有内容锚点）：" + "、".join(factored_notes))
-        anchor_rows.append(
-            "> 细小知识点查重：仅当疑似与早期旧课存在细节点重叠时，严禁整篇 Read，可与查源同轮合并 `Grep` 1 次 `.handoff/course-index.md` 的「细粒度知识点速查库」。"
-        )
-        anchor_rows.append("")
-    anchor_rows.extend([
-        "| 文件名 | 标题 | 核心内容锚点（含中文短标题） |",
-        "| :--- | :--- | :--- |",
-    ])
-    for fname, title, anc_pairs in lesson_meta:
-        core_pairs = [(a, lbl) for a, lbl in anc_pairs if a not in factored_anchors]
-        anc_str = (
-            ", ".join(f"`#{a}`({lbl.replace('|', '/')})" if lbl else f"`#{a}`" for a, lbl in core_pairs)
-            if core_pairs
-            else "*(仅通用锚点)*"
-        )
-        anchor_rows.append(f"| `{fname}` | {title} | {anc_str} |")
+    if not lesson_meta:
+        anchor_rows.append("*(当前尚未发布前序课件，本课为开篇第 1 课；`prev_lesson_file` 留空即可，无需硬凑旧课互链。)*")
+    else:
+        if factored_notes:
+            anchor_rows.append("> 通用尾锚点（已提取公因式，下表仅列各课独有内容锚点）：" + "、".join(factored_notes))
+            anchor_rows.append(
+                "> 细小知识点查重：仅当疑似与早期旧课存在细节点重叠时，严禁整篇 Read，可与查源同轮合并 `Grep` 1 次 `.handoff/course-index.md` 的「细粒度知识点速查库」。"
+            )
+            anchor_rows.append("")
+        anchor_rows.extend([
+            "| 文件名 | 标题 | 核心内容锚点（含中文短标题） |",
+            "| :--- | :--- | :--- |",
+        ])
+        for fname, title, anc_pairs in lesson_meta:
+            core_pairs = [(a, lbl) for a, lbl in anc_pairs if a not in factored_anchors]
+            anc_str = (
+                ", ".join(f"`#{a}`({lbl.replace('|', '/')})" if lbl else f"`#{a}`" for a, lbl in core_pairs)
+                if core_pairs
+                else "*(仅通用锚点)*"
+            )
+            anchor_rows.append(f"| `{fname}` | {title} | {anc_str} |")
 
     # Reference pages
     ref_dir = course_dir / "reference"
@@ -522,7 +533,7 @@ def prepare_lesson(
         chap_md,
         "",
         "## 2. Open Loops 与近期教学笔记",
-        extract_notes_slice(course_dir / "NOTES.md", lesson_int, tail_count=notes_tail, remake=remake),
+        extract_notes_slice(course_dir / "NOTES.md", lesson, tail_count=notes_tail, remake=remake),
         "",
         "## 3. 上一课衔接",
         extract_prev_handoff(course_dir, prev_file),
@@ -586,6 +597,7 @@ def prepare_lesson(
     return {
         "status": "ok",
         "course": str(course_dir),
+        "course_config": load_course_config(course_dir) or None,
         "lesson_number": lesson,
         "existing_slug": existing_slug or None,
         "chapter_anchor": chapter_anchor,

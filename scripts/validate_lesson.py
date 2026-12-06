@@ -23,6 +23,8 @@ import sys
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
+from export_course_index import load_course_config
+
 
 FONT_SIZE_BY_CLASS = {
     "svg-title": 12.5,
@@ -203,9 +205,9 @@ def check_svg_geometry(
 
 def validate_html(
     html_path: Path,
-    palette: str = "indigo",
-    font: str = "xingkai",
-    bg: str = "paperboat",
+    palette: str | None = None,
+    font: str | None = None,
+    bg: str | None = None,
 ) -> tuple[list[str], list[str], dict[str, object]]:
     errors: list[str] = []
     warnings: list[str] = []
@@ -213,6 +215,13 @@ def validate_html(
 
     if not html_path.exists():
         return [f"HTML file does not exist: {html_path}"], [], stats
+
+    course_dir = html_path.parent.parent if html_path.parent.name == "lessons" else html_path.parent
+    cfg = load_course_config(course_dir)
+    palette = palette or str(cfg.get("palette") or "indigo")
+    font = font or str(cfg.get("font") or "xingkai")
+    bg = bg if bg is not None else str(cfg.get("bg") if "bg" in cfg else "paperboat")
+    stats["preset"] = {"palette": palette, "font": font, "bg": bg}
 
     raw = html_path.read_text(encoding="utf-8")
     lesson_dir = html_path.parent
@@ -337,9 +346,9 @@ def validate_html(
 def main() -> int:
     parser = argparse.ArgumentParser(description="Validate a rendered MyStyle HTML lesson file (incl. SVG geometry).")
     parser.add_argument("html", help="Path to `<course>/lessons/<lesson>-<slug>.html`")
-    parser.add_argument("--palette", default="indigo")
-    parser.add_argument("--font", default="xingkai")
-    parser.add_argument("--bg", default="paperboat")
+    parser.add_argument("--palette", default=None, help="Expected MyStyle palette (defaults to course.json or indigo)")
+    parser.add_argument("--font", default=None, help="Expected MyStyle font (defaults to course.json or xingkai)")
+    parser.add_argument("--bg", default=None, help="Expected MyStyle margin bg (defaults to course.json or paperboat)")
     args = parser.parse_args()
 
     html_path = Path(args.html).resolve()
