@@ -26,6 +26,7 @@ from pathlib import Path
 
 from export_course_index import (
     export_index,
+    extract_anchor_summaries,
     extract_glossary_terms,
     extract_learning_records,
     extract_primary_anchors,
@@ -413,22 +414,22 @@ def prepare_lesson(
     else:
         shown_lessons = eligible_lessons
 
-    lesson_meta: list[tuple[str, str, list[str]]] = []
+    lesson_meta: list[tuple[str, str, list[tuple[str, str]]]] = []
     for lf in shown_lessons:
         raw = lf.read_text(encoding="utf-8", errors="replace")
         title = extract_title(raw, lf.stem).replace("|", "\\|")
-        anchors = extract_primary_anchors(raw)
-        lesson_meta.append((lf.name, title, anchors))
+        anc_pairs = extract_anchor_summaries(raw)
+        lesson_meta.append((lf.name, title, anc_pairs))
 
     # Losslessly factor out universal tail anchors present in >=85% of lessons (listing exact exceptions)
     factored_anchors: set[str] = set()
     factored_notes: list[str] = []
     if len(lesson_meta) >= 4:
         for cand in ("practice", "review", "sources"):
-            present_cnt = sum(1 for _, _, ancs in lesson_meta if cand in ancs)
+            present_cnt = sum(1 for _, _, pairs in lesson_meta if any(a == cand for a, _ in pairs))
             if present_cnt / len(lesson_meta) >= 0.85:
                 factored_anchors.add(cand)
-                missing = [name[:4] for name, _, ancs in lesson_meta if cand not in ancs]
+                missing = [name[:4] for name, _, pairs in lesson_meta if not any(a == cand for a, _ in pairs)]
                 if missing:
                     factored_notes.append(f"`#{cand}`（除 `{','.join(missing)}` 外均有）")
                 else:
@@ -437,14 +438,21 @@ def prepare_lesson(
     anchor_rows: list[str] = []
     if factored_notes:
         anchor_rows.append("> 通用尾锚点（已提取公因式，下表仅列各课独有内容锚点）：" + "、".join(factored_notes))
+        anchor_rows.append(
+            "> 细小知识点查重：仅当疑似与早期旧课存在细节点重叠时，严禁整篇 Read，可与查源同轮合并 `Grep` 1 次 `.handoff/course-index.md` 的「细粒度知识点速查库」。"
+        )
         anchor_rows.append("")
     anchor_rows.extend([
-        "| 文件名 | 标题 | 核心内容锚点 |",
+        "| 文件名 | 标题 | 核心内容锚点（含中文短标题） |",
         "| :--- | :--- | :--- |",
     ])
-    for fname, title, anchors in lesson_meta:
-        core_ancs = [a for a in anchors if a not in factored_anchors]
-        anc_str = ", ".join(f"`#{a}`" for a in core_ancs) if core_ancs else "*(仅通用锚点)*"
+    for fname, title, anc_pairs in lesson_meta:
+        core_pairs = [(a, lbl) for a, lbl in anc_pairs if a not in factored_anchors]
+        anc_str = (
+            ", ".join(f"`#{a}`({lbl.replace('|', '/')})" if lbl else f"`#{a}`" for a, lbl in core_pairs)
+            if core_pairs
+            else "*(仅通用锚点)*"
+        )
         anchor_rows.append(f"| `{fname}` | {title} | {anc_str} |")
 
     # Reference pages
